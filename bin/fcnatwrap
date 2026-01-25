@@ -1,0 +1,3 @@
+#!/bin/sh
+export LD_PRELOAD="$(dirname "$(realpath "$(command -v "$0")")")/../lib/fcnatfwpshare.so${LD_PRELOAD:+:}$LD_PRELOAD"
+exec "$@"
