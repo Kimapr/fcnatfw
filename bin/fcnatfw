@@ -37,6 +37,10 @@ fi
 port_of() { printf '%s\n' "$1" | sed -E 's/.*:([0-9]*)/\1/'; }
 ip_of() { printf '%s\n' "$1" | sed -E 's/(.*):[0-9]*/\1/'; }
 
+randstream() { local char; while true; do char=$((RANDOM%36)); if [ $char -ge 10 ]; then char=$((65+char-10)); else char=$((48+char)); fi; printf "\\$(printf '%.3o' "$char")"; done; }
+
+upnp_id="fcnatfw_$(randstream | head -c10)"
+
 if printf '%s\n' "$STUNSERVER" | grep -q ':[0-9]*$'; then
 	STUNPORT="$(port_of "$STUNSERVER")"
 	STUNIP="$(ip_of "$STUNSERVER")"
@@ -76,6 +80,8 @@ upnpc_direct() {
 declare -a UPNPS
 declare -a UMAPS
 
+NO_UPNP_IP=''
+
 find_upnp() {
 
 	local count
@@ -88,13 +94,15 @@ find_upnp() {
 	while true; do
 		addr="$(ping -n -c 1 -t $((count + 1)) -w 2 "$STUNIP" | grep -o '^From [^ ]*[^ :]' | sed 's/^From //')";
 
-		if test -z "$addr"; then
+		if test -z "$addr" || test "$addr" = "$NO_UPNP_IP"; then
 			break;
 		fi
 
 		url="$(upnp_poke "$addr")"
 
 		if test -z "$url"; then
+			NO_UPNP_IP="$addr"
+			printf 'Not an UPnP server: %s\n' "$addr" >&2
 			break;
 		fi
 
@@ -137,17 +145,23 @@ upnp_forward() {
 	if test -z "${UPNPS[0]}"; then
 		return
 	fi
+	local addr
+	local oldfaddr
+	local port
+	local faddr
 	{
 		read port
 		addr="$(upnpc -u "${UPNPS[0]}" -s | grep 'Local LAN' -m1 | sed 's/.* *: *//')"
 		UMAPS=()
 		for i in "${UPNPS[@]}"; do
 			read portex
-			faddr="$(upnpc -u "$i" -a "$addr" "$port" "$portex" "$PROTOCOL" | grep -m1 'external .* is redirected' | sed -E 's/^external ([^ ]*).*$/\1/')"
+			faddr="$(upnpc -u "$i" -e "$upnp_id" -a "$addr" "$port" "$portex" "$PROTOCOL" | grep -m1 'external .* is redirected' | sed -E 's/^external ([^ ]*).*$/\1/')"
 			if test -z "$faddr"; then
 				return 1;
 			fi
-			printf 'CREATE UPnP mapping %s -> %s:%s\n' "$faddr" "$addr" "$port" >&2
+			if test -z "$1"; then
+				printf 'CREATE UPnP mapping %s -> %s:%s\n' "$faddr" "$addr" "$port" >&2
+			fi
 			oldfaddr="$addr:$port"
 			addr="$(ip_of "$faddr")"
 			port="$(port_of "$faddr")"
@@ -157,6 +171,9 @@ upnp_forward() {
 }
 
 if ! command -v upnpc > /dev/null; then
+	find_upnp() {
+		true
+	}
 	upnp_unforward() {
 		true
 	}
@@ -165,15 +182,29 @@ if ! command -v upnpc > /dev/null; then
 	}
 fi
 
+time_ms() {
+	echo $(("$(date +%s%N | head -c-7)"))
+}
+
+ms_to_s() {
+	printf '%s\n' "$1" | sed -E 's/(...)$/.\1/'
+}
+
 stunloop() {
-	faddr=""
+	local faddr=""
+	local nfaddr
+	local dt
+	local stunout
+	local begin_t="$(time_ms)"
+	local last_upnp="$(time_ms)"
 
 	while true; do
 		printf 'binding STUN... ' >&2
-		nfaddr="$("$wrapper" stunclient "$STUNIP" "$STUNPORT" --localport "$(ext_ports | head -n1)" --protocol "$PROTOCOL" |
+		stunout="$("$wrapper" stunclient "$STUNIP" "$STUNPORT" --localport "$(ext_ports | head -n1)" --protocol "$PROTOCOL")"
+		nfaddr="$(printf '%s\n' "$stunout" |
 			grep 'Mapped address' | sed 's/^[^:]*: *//')"
 		if test -z "$nfaddr"; then
-			printf "Error!\n" >&2
+			printf "Error! %s\n" "$stunout" >&2
 		else
 			printf "Ok (%s)\n" "$nfaddr" >&2
 		fi
@@ -181,12 +212,21 @@ stunloop() {
 			printf '%s\n' "$nfaddr";
 			faddr="$nfaddr";
 		fi
-		sleep 5
+		dt="$((5000 - ($(time_ms) - begin_t) ))"
+		if [ $dt -ge 0 ]; then
+			sleep $(ms_to_s $dt)
+		fi
+		begin_t="$(time_ms)"
+		if [ $(($(time_ms) - last_upnp)) -ge 30000 ]; then
+			find_upnp
+			upnp_forward
+			last_upnp="$(time_ms)"
+		fi
 	done
 }
 
 trap upnp_unforward EXIT
 
 find_upnp
-upnp_forward || exit
+upnp_forward
 stunloop
